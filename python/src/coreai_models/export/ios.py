@@ -60,6 +60,20 @@ OUTPUT_LOGITS_NAME = "out_logits"
 # ---------------------------------------------------------------------------
 
 
+def _kv_cached_embed_size(config, head_dim: int) -> int:
+    """Compute the channel count for iOS KV cache tensors.
+
+    Standard models use n_kv_heads * head_dim.  Gemma4 merges sliding and
+    global attention along the channel axis and needs
+    n_kv_heads * (head_dim + global_head_dim).
+    """
+    n_kv = config.num_key_value_heads
+    ghd = getattr(config, "global_head_dim", None)
+    if isinstance(ghd, int) and ghd > 0:
+        return n_kv * (head_dim + ghd)
+    return n_kv * head_dim
+
+
 def _build_ios_reference_inputs(
     model: torch.nn.Module,
     config,
@@ -86,10 +100,11 @@ def _build_ios_reference_inputs(
     else:
         head_dim = config.hidden_size // config.num_attention_heads
 
+    cache_channels = _kv_cached_embed_size(config, head_dim)
     key_cache = torch.zeros(
         config.num_hidden_layers,
         1,
-        config.num_key_value_heads * head_dim,
+        cache_channels,
         1,
         max_context_length,
         dtype=torch.float16,
@@ -372,7 +387,7 @@ async def export_ios_model(
         gather_embeddings_program=gather_program,
         load_embeddings_program=load_program,
         max_context_length=max_context_length,
-        kv_cached_embed_size=config.num_key_value_heads * head_dim,
+        kv_cached_embed_size=_kv_cached_embed_size(config, head_dim),
         hidden_size=config.hidden_size,
         num_layers=config.num_hidden_layers,
     )
