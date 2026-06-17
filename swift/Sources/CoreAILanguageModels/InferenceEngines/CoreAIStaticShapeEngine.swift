@@ -6,7 +6,6 @@
 import CoreAI
 import CoreAIShared
 import Foundation
-import Synchronization
 
 /// Static-shape inference engine using Core AI models.
 public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
@@ -38,6 +37,11 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
     // Embedding table loaded once at init.
     private let embeddingTable: NDArray
 
+    // Externalized Per-Layer Embeddings (Gemma4), loaded once at init when the
+    // model graph declares a `ple_embeddings` input. nil for models without PLE.
+    private let perLayerEmbeddings: PerLayerEmbeddings?
+    private static let pleInputName = "ple_embeddings"
+
     // Largest query length across all extend functions — used as prefill threshold.
     private let maxQueryLength: Int
 
@@ -48,19 +52,13 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
     // Number of tokens already processed in the current sequence.
     private var processedTokenCount: Int = 0
 
-    // Track in-flight generation via token
-    private let _activeToken = Mutex<GenerationToken?>(nil)
-
-    public var isBusy: Bool { _activeToken.withLock { $0 != nil } }
-
-    /// Clear the engine's active token if it matches the given token.
-    func clearTokenIfActive(_ token: GenerationToken) {
-        _activeToken.withLock { if $0 === token { $0 = nil } }
-    }
-
     // MARK: - Initialization
 
-    public init(configuration: ModelConfig, preparedModel: PreparedModel) async throws {
+    public init(
+        configuration: ModelConfig,
+        preparedModel: PreparedModel,
+        perLayerEmbeddingsURL: URL? = nil
+    ) async throws {
         self.config = configuration
         self.model = preparedModel.model
         self.functions = [:]
@@ -106,6 +104,21 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         // Load embeddings
         self.embeddingTable = try await Self.loadEmbeddingTable(from: model)
 
+        // Load externalized Per-Layer Embeddings (Gemma4) if the graph wants them.
+        let wantsPLE = largestExtendDescriptor.inputNames.contains(Self.pleInputName)
+        if wantsPLE {
+            guard let pleURL = perLayerEmbeddingsURL else {
+                throw InferenceRuntimeError.invalidState(
+                    "Model declares '\(Self.pleInputName)' input but no PLE artifact was provided")
+            }
+            let ple = try PerLayerEmbeddings(contentsOf: pleURL)
+            CLILogger.log(
+                "Loaded PLE table: vocab=\(ple.vocabSize), rowWidth=\(ple.rowWidth) from \(pleURL.lastPathComponent)")
+            self.perLayerEmbeddings = ple
+        } else {
+            self.perLayerEmbeddings = nil
+        }
+
         // Allocate KV cache IOSurfaces sized to the max-context descriptor
         if case .ndArray(let keyCacheDescriptor) = largestExtendDescriptor.stateDescriptor(of: Self.keyCacheName),
             case .ndArray(let valueCacheDescriptor) = largestExtendDescriptor.stateDescriptor(of: Self.valueCacheName)
@@ -125,7 +138,23 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
 
     public convenience init(configuration: ModelConfig, modelURL: URL) async throws {
         let preparedModel = try await PreparedModel.prepare(at: modelURL)
-        try await self.init(configuration: configuration, preparedModel: preparedModel)
+        let pleURL = Self.resolvePerLayerEmbeddingsURL(near: modelURL)
+        try await self.init(
+            configuration: configuration,
+            preparedModel: preparedModel,
+            perLayerEmbeddingsURL: pleURL
+        )
+    }
+
+    /// Looks for a sibling `*_ple.safetensors` artifact in the bundle directory
+    /// (the parent of the `.aimodel`). Returns nil when none is present.
+    static func resolvePerLayerEmbeddingsURL(near modelURL: URL) -> URL? {
+        let bundleDir = modelURL.deletingLastPathComponent()
+        guard
+            let entries = try? FileManager.default.contentsOfDirectory(
+                at: bundleDir, includingPropertiesForKeys: nil)
+        else { return nil }
+        return entries.first { $0.lastPathComponent.hasSuffix("_ple.safetensors") }
     }
 
     // MARK: - Initialization Helpers
@@ -251,10 +280,15 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         descriptor: InferenceFunctionDescriptor, config: ModelConfig
     ) -> Int {
         if case .ndArray(let keyDesc) = descriptor.stateDescriptor(of: keyCacheName) {
+            // A dynamic (-1) last dim can't be a concrete context length; fall
+            // back to the configured max so function selection still matches.
             if keyDesc.shape.contains(-1) {
                 return config.maxContextLength
             }
-            return keyDesc.shape.max() ?? config.maxContextLength
+            // KV cache shape is [n_layers, batch, channels, 1, seq_len]; the
+            // context length is the last dimension. (Not max(): models with a
+            // merged dual-head-dim cache have more channels than context.)
+            return keyDesc.shape.last ?? config.maxContextLength
         }
         return config.maxContextLength
     }
@@ -327,16 +361,48 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
         with input: [TokenId],
         samplingConfiguration: SamplingConfiguration,
         inferenceOptions: InferenceOptions
-    ) throws -> GenerationSequence {
-        let token = GenerationToken()
-        _activeToken.withLock { $0 = token }
-        return GenerationSequence(
-            engine: self,
-            input: input,
-            samplingConfiguration: samplingConfiguration,
-            inferenceOptions: inferenceOptions,
-            generationToken: token
-        )
+    ) throws -> some AsyncSequence<InferenceOutput, Error> {
+        AsyncThrowingStream { continuation in
+            Task {
+                do {
+                    let forced = inferenceOptions.forcedContinuation
+                    let maxTokens: Int
+                    if let forced {
+                        maxTokens = forced.count
+                    } else {
+                        maxTokens = min(
+                            inferenceOptions.maxTokens ?? Int.max,
+                            max(0, self.config.maxContextLength - input.count)
+                        )
+                    }
+                    let returnsLogits = inferenceOptions.includeLogits
+                    var inputTokens = input
+
+                    for i in 0..<maxTokens {
+                        try Task.checkCancellation()
+                        // When forced, we still need the forward pass (for logits + KV cache update)
+                        // but skip the sampler — the next token is predetermined.
+                        let (logits, sampledToken) = try await self.inference(
+                            inputTokens: inputTokens,
+                            samplingConfig: samplingConfiguration,
+                            returnsLogits: returnsLogits || forced != nil
+                        )
+
+                        let nextToken = forced?[i] ?? sampledToken
+
+                        continuation.yield(
+                            InferenceOutput(
+                                tokenId: nextToken,
+                                logits: returnsLogits ? logits : nil
+                            ))
+                        inputTokens.append(nextToken)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+        }
     }
 
     // MARK: - Inference
@@ -499,6 +565,37 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             inputs[stepName] = step
         }
 
+        // Per-Layer Embeddings (Gemma4): gather INT8 rows for this batch's tokens.
+        if desc.inputNames.contains(Self.pleInputName),
+            case .ndArray(let nd) = desc.inputDescriptor(of: Self.pleInputName)
+        {
+            guard let ple = perLayerEmbeddings else {
+                throw InferenceRuntimeError.invalidState(
+                    "Graph '\(graphName)' wants '\(Self.pleInputName)' but no PLE table is loaded")
+            }
+            let elementCount = nd.shape.reduce(1, *)
+            let rowWidth = nd.shape.last ?? ple.rowWidth
+            guard rowWidth == ple.rowWidth else {
+                throw InferenceRuntimeError.invalidState(
+                    "PLE row width mismatch: graph expects \(rowWidth), table has \(ple.rowWidth)")
+            }
+            var pleArray = NDArray(descriptor: nd)
+            var pleView = pleArray.mutableView(as: Int8.self)
+            // The flat row-major gather below assumes a contiguous buffer; the
+            // ple_embeddings input is exported without interleave so it is, but
+            // verify rather than silently write to wrong offsets.
+            guard pleView.contiguousElements != nil else {
+                throw InferenceRuntimeError.invalidState(
+                    "ple_embeddings array has non-contiguous layout")
+            }
+            pleView.withUnsafeMutablePointer { ptr, _, _ in
+                ptr.update(repeating: 0, count: elementCount)
+                let buf = UnsafeMutableBufferPointer(start: ptr, count: elementCount)
+                ple.gather(tokenIDs: Array(batchTokens), batchSize: batchSize, into: buf)
+            }
+            inputs[Self.pleInputName] = pleArray
+        }
+
         return inputs
     }
 
@@ -545,18 +642,7 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
 
     // MARK: - Lifecycle
 
-    public func cancel() async throws {
-        _activeToken.withLock {
-            $0?.cancel()
-            $0 = nil
-        }
-    }
-
     public func reset() {
-        _activeToken.withLock {
-            $0?.cancel()
-            $0 = nil
-        }
         let resetSpan = InstrumentsProfiler.beginReset(engine: "StaticShape")
         processedTokenCount = 0
         resetSpan.end()
@@ -567,146 +653,5 @@ public final class StaticShapeEngine: InferenceEngine, @unchecked Sendable {
             self.functions[fnName] = try Self.requireFunction(model: model, functionName: fnName)
         }
         reset()
-    }
-}
-
-extension StaticShapeEngine {
-    /// Async sequence of `InferenceOutput` produced by `generate()`.
-    ///
-    /// Iteration is structured: state lives on the iterator and releases naturally
-    /// when iteration ends or the iterator is dropped (covering early break / task
-    /// cancellation).
-    public struct GenerationSequence: InferenceOutputSequence {
-        public typealias Element = InferenceOutput
-        public typealias Failure = Error
-
-        let engine: StaticShapeEngine
-        let input: [TokenId]
-        let samplingConfiguration: SamplingConfiguration
-        let inferenceOptions: InferenceOptions
-        let generationToken: GenerationToken
-
-        /// Shared with the iterator so the caller can read why generation ended.
-        let stopReasonStore = StopReasonStore()
-
-        public var stopReason: StopReason? { stopReasonStore.stopReason }
-
-        public func setStopReason(_ reason: StopReason) {
-            stopReasonStore.set(reason)
-        }
-
-        public func makeAsyncIterator() -> Iterator {
-            Iterator(
-                engine: engine,
-                input: input,
-                samplingConfiguration: samplingConfiguration,
-                inferenceOptions: inferenceOptions,
-                stopReasonStore: stopReasonStore,
-                generationToken: generationToken
-            )
-        }
-    }
-}
-
-extension StaticShapeEngine.GenerationSequence {
-    public struct Iterator: AsyncIteratorProtocol {
-        public typealias Element = InferenceOutput
-        public typealias Failure = Error
-
-        private let engine: StaticShapeEngine
-        private let samplingConfiguration: SamplingConfiguration
-        private let returnsLogits: Bool
-        private let forcedContinuation: [StaticShapeEngine.TokenId]?
-        private let maxTokens: Int
-        private let stopReasonStore: StopReasonStore
-        private let generationToken: GenerationToken
-
-        private var inputTokens: [StaticShapeEngine.TokenId]
-        private var step: Int = 0
-        private var finished: Bool = false
-
-        init(
-            engine: StaticShapeEngine,
-            input: [StaticShapeEngine.TokenId],
-            samplingConfiguration: SamplingConfiguration,
-            inferenceOptions: InferenceOptions,
-            stopReasonStore: StopReasonStore,
-            generationToken: GenerationToken
-        ) {
-            self.engine = engine
-            self.samplingConfiguration = samplingConfiguration
-            self.returnsLogits = inferenceOptions.includeLogits
-            self.forcedContinuation = inferenceOptions.forcedContinuation
-            self.stopReasonStore = stopReasonStore
-            self.generationToken = generationToken
-            self.inputTokens = input
-            if let forced = inferenceOptions.forcedContinuation {
-                self.maxTokens = forced.count
-            } else {
-                self.maxTokens = Swift.min(
-                    inferenceOptions.maxTokens ?? Int.max,
-                    Swift.max(0, engine.config.maxContextLength - input.count)
-                )
-            }
-        }
-
-        public mutating func next() async throws -> InferenceOutput? {
-            if finished { return nil }
-
-            if generationToken.isCancelled {
-                stopReasonStore.set(.cancelled)
-                finishAndRelease()
-                return nil
-            }
-
-            guard step < maxTokens else {
-                // Natural exhaustion. Don't clobber a reason a decoder set (e.g. `.eos`).
-                stopReasonStore.setIfUnset(.maxTokens)
-                finishAndRelease()
-                return nil
-            }
-
-            do {
-                try Task.checkCancellation()
-
-                // When forced, we still need the forward pass (for logits + KV cache update)
-                // but skip the sampler — the next token is predetermined.
-                let (logits, sampledToken) = try await engine.inference(
-                    inputTokens: inputTokens,
-                    samplingConfig: samplingConfiguration,
-                    returnsLogits: returnsLogits || forcedContinuation != nil
-                )
-
-                // Check cancellation after inference step
-                if generationToken.isCancelled {
-                    stopReasonStore.set(.cancelled)
-                    finishAndRelease()
-                    return nil
-                }
-
-                let nextToken = forcedContinuation?[step] ?? sampledToken
-                inputTokens.append(nextToken)
-                step += 1
-
-                return InferenceOutput(
-                    tokenId: nextToken,
-                    logits: returnsLogits ? logits : nil
-                )
-            } catch is CancellationError {
-                stopReasonStore.set(.cancelled)
-                finishAndRelease()
-                throw CancellationError()
-            } catch {
-                stopReasonStore.set(.error)
-                finishAndRelease()
-                throw error
-            }
-        }
-
-        private mutating func finishAndRelease() {
-            guard !finished else { return }
-            finished = true
-            engine.clearTokenIfActive(generationToken)
-        }
     }
 }

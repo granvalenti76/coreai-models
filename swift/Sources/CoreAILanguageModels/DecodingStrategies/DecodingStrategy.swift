@@ -76,13 +76,7 @@ public struct StopSequences: Sendable {
     /// Initialize with tokenizer, automatically including EOS tokens
     /// - Parameter tokenizer: Tokenizer to extract EOS token from
     /// - Parameter additionalSequences: Optional additional stop sequences to include
-    /// - Parameter additionalEosTokenIds: Optional additional single-token EOS IDs
-    ///   (e.g. from tokenizer_config.json's `additional_special_tokens`)
-    public init(
-        for tokenizer: any Tokenizer,
-        additionalSequences: [[Int32]] = [],
-        additionalEosTokenIds: [Int32] = []
-    ) {
+    public init(for tokenizer: any Tokenizer, additionalSequences: [[Int32]] = []) {
         var allSequences = additionalSequences
 
         // Collect existing single-token sequences to avoid duplicates
@@ -94,14 +88,6 @@ public struct StopSequences: Sendable {
         // Add tokenizer's EOS token if available and not already present
         if let eosTokenId = tokenizer.eosTokenId {
             let token = Int32(eosTokenId)
-            if !existingTokens.contains(token) {
-                existingTokens.insert(token)
-                allSequences.append([token])
-            }
-        }
-
-        // Add additional EOS token IDs (e.g. from tokenizer_config.json)
-        for token in additionalEosTokenIds {
             if !existingTokens.contains(token) {
                 existingTokens.insert(token)
                 allSequences.append([token])
@@ -120,24 +106,12 @@ public struct StopSequences: Sendable {
     /// - Parameter recentTokens: Buffer of recently generated tokens
     /// - Returns: true if any sequence matches the end of the buffer
     public func matches(recentTokens: [Int32]) -> Bool {
-        matchedSequence(recentTokens: recentTokens) != nil
-    }
-
-    /// Return the stop sequence whose tokens match the end of `recentTokens`.
-    ///
-    /// Same suffix-matching logic as `matches(recentTokens:)`, but returns the
-    /// matched sequence so callers can report *why* generation stopped (e.g. to
-    /// decode the sequence into a `StopReason.stopSequence` string).
-    ///
-    /// - Parameter recentTokens: Buffer of recently generated tokens
-    /// - Returns: The matched sequence, or nil if none matched.
-    public func matchedSequence(recentTokens: [Int32]) -> [Int32]? {
         for sequence in sequences {
             if recentTokens.suffix(sequence.count).elementsEqual(sequence) {
-                return sequence
+                return true
             }
         }
-        return nil
+        return false
     }
 
     /// Check if empty (no stop sequences)
@@ -156,12 +130,7 @@ public struct StopSequences: Sendable {
 /// Decoding strategies produce text + optional enrichments (logits, token IDs)
 /// from an inference engine.
 public protocol DecodingStrategy: Sendable {
-    associatedtype ResultSequence: AsyncSequence<GenerationResult, Error>
-
     /// Stream decoded text with optional logits.
-    ///
-    /// Performs any required setup (session creation, tokenization, engine reset) eagerly before returning, so the
-    /// returned sequence is ready to iterate.
     ///
     /// - Parameters:
     ///   - input: Input specification (raw text, prompt, or pre-tokenized)
@@ -178,7 +147,7 @@ public protocol DecodingStrategy: Sendable {
         samplingConfiguration: SamplingConfiguration,
         options: InferenceOptions,
         stopSequences: StopSequences
-    ) async throws -> ResultSequence
+    ) -> AsyncThrowingStream<GenerationResult, Error>
 }
 
 // MARK: - Decoding Strategy Factory
@@ -191,7 +160,7 @@ public struct DecodingStrategyFactory {
     ///   - parameters: Optional parameters for configuring the strategy
     /// - Returns: A configured decoding strategy instance
     public static func create(type: DecodingType, parameters: DecodingParameters = DecodingParameters())
-        -> any DecodingStrategy
+        -> DecodingStrategy
     {
         switch type {
         case .vanilla:

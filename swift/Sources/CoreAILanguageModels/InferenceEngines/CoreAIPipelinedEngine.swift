@@ -41,12 +41,6 @@ final class CoreAIPipelinedEngine: InferenceEngine, Sendable {
     private let engineInUse = Atomic<Bool>(false)
     let config: ModelConfig
 
-    // Generation lifecycle
-    private let _activeToken = Mutex<GenerationToken?>(nil)
-    private let _generationTask = Mutex<Task<Void, Never>?>(nil)
-
-    var isBusy: Bool { _activeToken.withLock { $0 != nil } }
-
     init(
         config: ModelConfig,
         preparedModel: PreparedModel,
@@ -93,7 +87,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, Sendable {
         with input: [TokenId],
         samplingConfiguration: SamplingConfiguration,
         inferenceOptions: InferenceOptions
-    ) throws -> GenerationSequence {
+    ) throws -> some AsyncSequence<InferenceOutput, Error> {
         if inferenceOptions.includeLogits {
             throw InferenceRuntimeError.invalidArgument(
                 "CoreAI pipelined engine does not support logits (GPU-side sampling). "
@@ -107,27 +101,18 @@ final class CoreAIPipelinedEngine: InferenceEngine, Sendable {
             )
         }
         let maxTokens = inferenceOptions.maxTokens
-        let stopReasonStore = StopReasonStore()
-        let (base, outputContinuation) =
-            AsyncThrowingStream<InferenceOutput, any Error>.makeStream()
-
-        let token = GenerationToken()
-        _activeToken.withLock { $0 = token }
-
-        let task = Task {
+        let (stream, outputContinuation) = AsyncThrowingStream<InferenceOutput, any Error>.makeStream()
+        Task {
             self.acquireEngine()
-            defer {
-                self.releaseEngine()
-                // Only clear if this generation still owns both slots
-                if self._activeToken.withLock({ $0 === token }) {
-                    self._activeToken.withLock { $0 = nil }
-                    self._generationTask.withLock { $0 = nil }
-                }
-            }
+            defer { self.releaseEngine() }
             do {
+                // Bridge: runCompletion yields TokenId via a TokenId continuation.
+                // We wrap each token into InferenceOutput in the yield callback.
                 let (tokenStream, tokenContinuation) =
                     AsyncThrowingStream<InferenceEngine.TokenId, any Error>.makeStream()
 
+                // Forward tokens from tokenStream → outputContinuation as InferenceOutput.
+                // This must run concurrently with runCompletion.
                 async let forwarding: Void = {
                     do {
                         for try await token in tokenStream {
@@ -146,18 +131,12 @@ final class CoreAIPipelinedEngine: InferenceEngine, Sendable {
                 )
                 tokenContinuation.finish()
                 await forwarding
-                stopReasonStore.setIfUnset(.maxTokens)
-                outputContinuation.finish()
-            } catch is CancellationError {
-                stopReasonStore.set(.cancelled)
                 outputContinuation.finish()
             } catch {
-                stopReasonStore.set(.error)
                 outputContinuation.finish(throwing: error)
             }
         }
-        _generationTask.withLock { $0 = task }
-        return GenerationSequence(base: base, stopReasonStore: stopReasonStore)
+        return stream
     }
 
     /// Wait for any in-flight generate() Task to return the engine.
@@ -172,30 +151,7 @@ final class CoreAIPipelinedEngine: InferenceEngine, Sendable {
         }
     }
 
-    func cancel() async throws {
-        let task: Task<Void, Never>? = _generationTask.withLock { task in
-            task?.cancel()
-            defer { task = nil }
-            return task
-        }
-        _activeToken.withLock {
-            $0?.cancel()
-            $0 = nil
-        }
-        await task?.value
-    }
-
     func reset() {
-        // Cancel active generation BEFORE draining — otherwise drain() waits
-        // forever for a producer that will never release the engine.
-        _activeToken.withLock {
-            $0?.cancel()
-            $0 = nil
-        }
-        _generationTask.withLock {
-            $0?.cancel()
-            $0 = nil
-        }
         drain()
         guard tryAcquireEngine() else { return }
         defer { releaseEngine() }
@@ -213,8 +169,13 @@ final class CoreAIPipelinedEngine: InferenceEngine, Sendable {
     }
 
     func validateSamplingStrategy(_ config: SamplingConfiguration) throws {
-        // All sampling configurations are now supported by the GPU sampler:
-        // greedy, temperature, topK, topP, and minP.
+        guard config.temperature > 0 else { return }
+        if config.topP != nil {
+            throw InferenceRuntimeError.invalidArgument(
+                "CoreAI pipelined GPU sampler does not support topP. "
+                    + "Only greedy (temperature=0) and temperature+topK are supported."
+            )
+        }
     }
 
     func warmup(queryLength: Int, sampling: SamplingConfiguration?) async throws {
@@ -529,7 +490,7 @@ private struct EngineImpl: ~Copyable {
         let newSampler = try MPSGraphSamplerFactory.makeSampler(
             device: device,
             vocabSize: self.config.vocabSize,
-            config: config
+            temperature: temperature
         )
         cachedSampler = newSampler
         cachedSamplerTemperature = temperature
@@ -672,7 +633,7 @@ private struct EngineImpl: ~Copyable {
         let localGPUSampler = gpuSampler
         let outputBuffer = inputTokensBuffer
         let logitsOffset = (actualTokenCount - 1) * vocabSize * MemoryLayout<UInt16>.size
-        let samplerStrategy = gpuSampler is MPSGraphArgmaxSampler ? "GPU-argmax" : "GPU-composite"
+        let samplerStrategy = gpuSampler is MPSGraphArgmaxSampler ? "GPU-argmax" : "GPU-topK"
         let samplerTemperature = cachedSamplerTemperature ?? 0.0
 
         let sampleSpan = InstrumentsProfiler.beginSampleEncoding(
@@ -856,7 +817,7 @@ private struct EngineImpl: ~Copyable {
         // queue FIFO ordering via MTLDispatchListApply), guaranteeing every
         // continuation.yield has returned before the caller calls finish().
         // We use a bare command buffer instead of the sampler to avoid the shared
-        // MPSGraphExecutableExecutionDescriptor issue in MPSGraphCompositeSampler.
+        // MPSGraphExecutableExecutionDescriptor issue in MPSGraphTopKSampler.
         await withCheckedContinuation { (sentinelCont: CheckedContinuation<Void, Never>) in
             do {
                 let queue = pipelineQueue
@@ -1089,54 +1050,5 @@ private struct EngineImpl: ~Copyable {
         CLILogger.log(
             "CoreAI pipelined warmup complete (\(shapesToWarm.count) shapes): \(String(format: "%.2f", warmupElapsed))ms"
         )
-    }
-}
-
-extension CoreAIPipelinedEngine {
-    /// Async sequence of `InferenceOutput` produced by `generate()`.
-    ///
-    /// Unlike the CPU engines, the pipelined engine samples on-device and drives
-    /// output from a producer `Task`, so this sequence forwards an underlying
-    /// `AsyncThrowingStream`. The producer records the `stopReason` directly.
-    public struct GenerationSequence: InferenceOutputSequence {
-        public typealias Element = InferenceOutput
-        public typealias Failure = Error
-
-        let base: AsyncThrowingStream<InferenceOutput, any Error>
-        let stopReasonStore: StopReasonStore
-
-        public var stopReason: StopReason? { stopReasonStore.stopReason }
-
-        public func setStopReason(_ reason: StopReason) {
-            stopReasonStore.set(reason)
-        }
-
-        public func makeAsyncIterator() -> Iterator {
-            Iterator(base: base.makeAsyncIterator(), stopReasonStore: stopReasonStore)
-        }
-    }
-}
-
-extension CoreAIPipelinedEngine.GenerationSequence {
-    public struct Iterator: AsyncIteratorProtocol {
-        public typealias Element = InferenceOutput
-        public typealias Failure = Error
-
-        var base: AsyncThrowingStream<InferenceOutput, any Error>.AsyncIterator
-        let stopReasonStore: StopReasonStore
-
-        public mutating func next() async throws -> InferenceOutput? {
-            do {
-                return try await base.next()
-            } catch is CancellationError {
-                // The producer Task is independent and won't observe the
-                // consumer's cancellation, so record it from the consumer side.
-                stopReasonStore.set(.cancelled)
-                throw CancellationError()
-            } catch {
-                stopReasonStore.set(.error)
-                throw error
-            }
-        }
     }
 }

@@ -30,10 +30,10 @@ class ModelEntry:
 @lru_cache(maxsize=1)
 def _get_registry() -> dict[str, ModelEntry]:
     """Build the model registry (cached singleton). Lazy imports to avoid circular deps."""
+    from coreai_models.models.ios.gemma4_text import Gemma4ForCausalLMForiOS
     from coreai_models.models.ios.mistral import MistralForCausalLMForiOS
     from coreai_models.models.ios.qwen2 import Qwen2ForCausalLMForiOS
     from coreai_models.models.ios.qwen3 import Qwen3ForCausalLMForiOS
-    from coreai_models.models.ios.gemma4_text import Gemma4ForCausalLMForiOS
     from coreai_models.models.macos.gemma3_text import Gemma3ForCausalLM
     from coreai_models.models.macos.gpt_oss import GptOssForCausalLM
     from coreai_models.models.macos.mistral import MistralForCausalLM
@@ -45,6 +45,11 @@ def _get_registry() -> dict[str, ModelEntry]:
     return {
         "gemma3_text": ModelEntry(
             macos_class=Gemma3ForCausalLM,
+            hf_config_attr="text_config",
+            hf_state_dict_prefix="language_model.",
+        ),
+        "gemma4_text": ModelEntry(
+            ios_class=Gemma4ForCausalLMForiOS,
             hf_config_attr="text_config",
             hf_state_dict_prefix="language_model.",
         ),
@@ -68,11 +73,6 @@ def _get_registry() -> dict[str, ModelEntry]:
         ),
         "qwen3_moe": ModelEntry(
             macos_class=Qwen3MoeForCausalLM,
-        ),
-        "gemma4_text": ModelEntry(
-            ios_class=Gemma4ForCausalLMForiOS,
-            hf_config_attr="text_config",
-            hf_state_dict_prefix="language_model.",
         ),
     }
 

@@ -84,11 +84,6 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         help: "Top-P (nucleus) sampling: consider tokens in top P probability mass (e.g., 0.9)")
     var topP: Double?
 
-    @Option(
-        name: .customLong("min-p"),
-        help: "Min-P sampling: keep tokens with probability >= minP × max probability (e.g., 0.05)")
-    var minP: Double?
-
     @Option(help: "Sampling strategy. Options: 'temperature' (default), 'greedy'")
     var samplingStrategy: String = "temperature"
 
@@ -308,9 +303,6 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         if let p = topP {
             CLILogger.log("TopP: \(p)", component: "Main")
         }
-        if let m = minP {
-            CLILogger.log("MinP: \(m)", component: "Main")
-        }
         if kvCacheStrategy != .auto {
             CLILogger.log("KV Cache Strategy: \(kvCacheStrategy.rawValue)", component: "Main")
             if let capacity = kvCacheInitialCapacity {
@@ -368,20 +360,6 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         CLILogger.log(
             "Tokenizer loaded from \(bundle.hasEmbeddedTokenizer ? "embedded bundle" : "HuggingFace")",
             component: "Main")
-
-        // Read additional stop token IDs from tokenizer_config.json (e.g. <end_of_turn> for Gemma)
-        let additionalEosTokenIds: [Int32]
-        if let tokenizerDir = bundle.tokenizerPath {
-            additionalEosTokenIds = LanguageConfig.additionalStopTokenIds(
-                from: tokenizerDir, tokenizer: tokenizer)
-            if !additionalEosTokenIds.isEmpty {
-                CLILogger.log(
-                    "Found \(additionalEosTokenIds.count) additional stop token(s) from tokenizer config: \(additionalEosTokenIds)",
-                    component: "Main")
-            }
-        } else {
-            additionalEosTokenIds = []
-        }
 
         CLILogger.log("Model loaded successfully:", component: "Main")
         CLILogger.log("   Name: \(modelName)", component: "Main")
@@ -517,7 +495,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 maxTokens: maxTokens,
                 actualInputTokens: actualInputTokens,
                 modelVocabSize: modelVocabSize,
-                additionalEosTokenIds: additionalEosTokenIds
+                extraEOSTokenIds: bundle.language.eosTokenIds ?? []
             )
         } else {
             // Generate text (timing handled by decoding strategies)
@@ -529,7 +507,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             let stopSequences = try validateAndEncodeStopTokens(
                 stopTokens: stopTokens,
                 tokenizer: tokenizer,
-                additionalEosTokenIds: additionalEosTokenIds
+                extraEOSTokenIds: bundle.language.eosTokenIds ?? []
             )
 
             // Check if logits are requested
@@ -615,7 +593,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         maxTokens: Int,
         actualInputTokens: Int,
         modelVocabSize: Int?,
-        additionalEosTokenIds: [Int32] = []
+        extraEOSTokenIds: [Int] = []
     ) async throws {
         let schema: String
         if FileManager.default.fileExists(atPath: schemaInput) {
@@ -629,7 +607,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         let stopSequences = try validateAndEncodeStopTokens(
             stopTokens: stopTokens,
             tokenizer: tokenizer,
-            additionalEosTokenIds: additionalEosTokenIds
+            extraEOSTokenIds: extraEOSTokenIds
         )
 
         guard let vocabSize = modelVocabSize else {
@@ -648,15 +626,14 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
             promptTokens: actualInputTokens, maxTokens: maxTokens)
 
         var generatedText = ""
-        let constrainedStream = try await constrainedStrategy.decode(
+        for try await result in constrainedStrategy.decode(
             from: input,
             tokenizer: tokenizer,
             inferenceEngine: inferenceEngine,
             samplingConfiguration: samplingConfiguration,
             options: InferenceOptions(maxTokens: maxTokens, includeLogits: true),
             stopSequences: stopSequences
-        )
-        for try await result in constrainedStream {
+        ) {
             generatedText += result.text
             print(result.text, terminator: "")
         }
@@ -677,14 +654,13 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
                 temperature: temperature,
                 topK: topK,
                 topP: topP,
-                minP: minP,
                 combined: !synchronousSampling
             )
         case "greedy":
-            // Fatal error if topK/topP/minP set with greedy
-            if topK != nil || topP != nil || minP != nil {
-                print("Error: --top-k, --top-p, and --min-p cannot be used with --sampling-strategy greedy")
-                print("Use --sampling-strategy temperature with --top-k/--top-p/--min-p, or remove them for greedy")
+            // Fatal error if topK/topP set with greedy
+            if topK != nil || topP != nil {
+                print("Error: --top-k and --top-p cannot be used with --sampling-strategy greedy")
+                print("Use --sampling-strategy temperature with --top-k/--top-p, or remove --top-k/--top-p for greedy")
                 throw ExitCode.failure
             }
             config = SamplingConfiguration(temperature: 0, combined: !synchronousSampling)
@@ -703,19 +679,23 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
     /// - Parameters:
     ///   - stopTokens: Array of stop token strings from CLI
     ///   - tokenizer: Tokenizer to use for encoding
-    ///   - additionalEosTokenIds: Additional EOS token IDs from tokenizer config
     /// - Returns: StopSequences containing all valid sequences plus tokenizer EOS tokens
     func validateAndEncodeStopTokens(
         stopTokens: [String],
         tokenizer: any Tokenizer,
-        additionalEosTokenIds: [Int32] = []
+        extraEOSTokenIds: [Int] = []
     ) throws -> StopSequences {
         var sequences: [[Int32]] = []
 
+        // Bundle-declared end-of-generation token ids (e.g. Gemma's
+        // <end_of_turn>) that the tokenizer's single eos_token doesn't cover.
+        for id in extraEOSTokenIds {
+            sequences.append([Int32(id)])
+            CLILogger.log("Added EOS stop token id \(id) from bundle metadata", component: "Main")
+        }
+
         for stopString in stopTokens {
-            // Encode without adding BOS/EOS so special token strings like
-            // "<end_of_turn>" resolve to their single token ID, not [BOS, id].
-            let tokens = tokenizer.encode(text: stopString, addSpecialTokens: false).map { Int32($0) }
+            let tokens = tokenizer.encode(text: stopString).map { Int32($0) }
 
             // Fatal error for empty encodings - user explicitly requested this stop token
             guard !tokens.isEmpty else {
@@ -741,11 +721,7 @@ struct LLMRunner: AsyncParsableCommand, Sendable {
         }
 
         // Use new initializer that automatically includes EOS tokens from tokenizer
-        return StopSequences(
-            for: tokenizer,
-            additionalSequences: sequences,
-            additionalEosTokenIds: additionalEosTokenIds
-        )
+        return StopSequences(for: tokenizer, additionalSequences: sequences)
     }
 
     // MARK: - Asset Type Label
