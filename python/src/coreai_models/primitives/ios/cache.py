@@ -165,6 +165,46 @@ class KVCacheHandler:
 
         return self._k_cache[layer_idx], self._v_cache[layer_idx]
 
+    def update_and_fetch_channels(
+        self: Self,
+        layer_idx: int,
+        offset: torch.IntTensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        num_token_updates: int,
+        channel_begin: int,
+        channel_end: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Update a sub-range of channels in the merged KV cache.
+
+        Used by Gemma4: its KV cache merges sliding-attention and global-attention
+        tensors along the channel axis. Sliding layers use channels
+        [0, sliding_channels); global layers use [sliding_channels, total).
+        """
+        assert self._k_cache is not None and self._v_cache is not None
+        torch._check(layer_idx < self._k_cache.size(0))
+        torch._check(channel_end > channel_begin)
+        torch._check(channel_end <= self._k_cache.size(2))
+
+        layer_index = self._layer_indices[layer_idx]
+        layer_index_end = self._layer_indices_end[layer_idx]
+        ch_begin = torch.tensor((channel_begin,), dtype=torch.int32)
+        ch_end = torch.tensor((channel_end,), dtype=torch.int32)
+
+        begin = torch.cat([layer_index, self._zero, ch_begin, self._zero, offset])
+        end = torch.cat([
+            layer_index_end, self._one, ch_end, self._one,
+            offset + num_token_updates,
+        ])
+
+        mutable_slice_update(x=self._k_cache, update=k.unsqueeze(0), begin=begin, end=end)
+        mutable_slice_update(x=self._v_cache, update=v.unsqueeze(0), begin=begin, end=end)
+
+        return (
+            self._k_cache[layer_idx, :, channel_begin:channel_end, :, :],
+            self._v_cache[layer_idx, :, channel_begin:channel_end, :, :],
+        )
+
     @property
     def k_cache(self) -> torch.Tensor:
         return self._k_cache
