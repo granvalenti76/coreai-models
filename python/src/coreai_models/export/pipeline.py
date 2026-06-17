@@ -283,10 +283,16 @@ async def _async_export_model(config: ExportConfig) -> str:
                 head_dim = hf_config.head_dim
             else:
                 head_dim = hf_config.hidden_size // hf_config.num_attention_heads
+            # Models like Gemma4 merge sliding + global cache along channels
+            ghd = getattr(hf_config, "global_head_dim", None)
+            if isinstance(ghd, int) and ghd > 0:
+                cache_channels = hf_config.num_key_value_heads * (head_dim + ghd)
+            else:
+                cache_channels = hf_config.num_key_value_heads * head_dim
             key_cache = torch.zeros(
                 hf_config.num_hidden_layers,
                 1,  # batch_size
-                hf_config.num_key_value_heads * head_dim,
+                cache_channels,
                 1,
                 effective_max_ctx,
                 dtype=torch.float16,
