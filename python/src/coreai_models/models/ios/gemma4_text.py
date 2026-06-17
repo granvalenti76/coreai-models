@@ -191,12 +191,13 @@ class Attention(nn.Module):
         x_conv = x.transpose(-3, -1)
         query = self.q_proj(x_conv)
 
-        # Reshape Q for norm + RoPE, keeping (B, S, n_heads, head_dim) so norm
-        # (over head_dim) and RoPE broadcast over heads at dim 2 — no n_heads<->S
-        # transpose into head format is needed.
+        # Reshape Q for norm + RoPE: (B, S, n_heads, head_dim), transpose to
+        # (B, n_heads, S, head_dim) so apply_rope broadcasts correctly.
         query = query.transpose(-3, -1).reshape(batch_size, query_len, n_heads, head_dim)
+        query = query.transpose(-2, -3)
         query = self.q_norm(query)
-        query = apply_rope(query, rope_cos, rope_sin, head_axis=2)
+        query = apply_rope(query, rope_cos, rope_sin)
+        query = query.transpose(-2, -3)
 
         if self.is_kv_shared:
             assert cache is not None and self.kv_shared_source_idx is not None
@@ -210,10 +211,13 @@ class Attention(nn.Module):
             key = self.k_proj(x_conv)
             value = self.v_proj(x_conv)
 
-            # Reshape K for norm + RoPE (B, S, n_kv_heads, head_dim)
+            # Reshape K for norm + RoPE (B, S, n_kv_heads, head_dim), transpose to
+            # (B, n_kv_heads, S, head_dim) so apply_rope broadcasts correctly.
             key = key.transpose(-3, -1).reshape(batch_size, query_len, n_kv_heads, head_dim)
+            key = key.transpose(-2, -3)
             key = self.k_norm(key)
-            key = apply_rope(key, rope_cos, rope_sin, head_axis=2)
+            key = apply_rope(key, rope_cos, rope_sin)
+            key = key.transpose(-2, -3)
 
             # K back to BC1S
             key = key.reshape(batch_size, query_len, 1, n_kv_heads * head_dim).transpose(-3, -1)
